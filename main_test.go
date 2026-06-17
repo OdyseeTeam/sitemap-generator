@@ -113,6 +113,48 @@ func TestLogSafeValueTruncatesAndScrubs(t *testing.T) {
 	}
 }
 
+func TestSitemapThumbnailURLSkipsUntrustedByDefault(t *testing.T) {
+	thumbnailPolicy = thumbnailPolicyTrusted
+	trustedThumbnailHostSet = parseTrustedThumbnailHosts("thumbnails.lbry.com")
+	t.Cleanup(func() {
+		thumbnailPolicy = thumbnailPolicyTrusted
+		trustedThumbnailHostSet = map[string]bool{}
+	})
+
+	got, reason := sitemapThumbnailURL("https://example.com/thumb.jpg")
+	if reason != thumbnailSkipUntrusted || got != "" {
+		t.Fatalf("expected untrusted thumbnail skip, got url=%q reason=%v", got, reason)
+	}
+
+	got, reason = sitemapThumbnailURL("https://thumbnails.lbry.com/example.jpg")
+	if reason != thumbnailSkipNone || got == "" {
+		t.Fatalf("expected trusted thumbnail, got url=%q reason=%v", got, reason)
+	}
+}
+
+func TestSitemapThumbnailURLProbesExternalThumbnails(t *testing.T) {
+	thumbnailPolicy = thumbnailPolicyProbeExternal
+	trustedThumbnailHostSet = map[string]bool{}
+	thumbnailReachabilityCache = map[string]bool{}
+	thumbnailProbe = func(raw string) bool { return raw == "https://example.com/thumb.jpg" }
+	t.Cleanup(func() {
+		thumbnailPolicy = thumbnailPolicyTrusted
+		trustedThumbnailHostSet = map[string]bool{}
+		thumbnailReachabilityCache = map[string]bool{}
+		thumbnailProbe = probeThumbnail
+	})
+
+	got, reason := sitemapThumbnailURL("https://example.com/thumb.jpg")
+	if reason != thumbnailSkipNone || got == "" {
+		t.Fatalf("expected reachable thumbnail, got url=%q reason=%v", got, reason)
+	}
+
+	got, reason = sitemapThumbnailURL("https://example.com/missing.jpg")
+	if reason != thumbnailSkipUnreachable || got != "" {
+		t.Fatalf("expected unreachable thumbnail skip, got url=%q reason=%v", got, reason)
+	}
+}
+
 func TestParseTags(t *testing.T) {
 	got := parseTags(`[{"name":"Mature"},{"value":"c:unlisted"}]`)
 	want := []string{"mature", "c:unlisted"}

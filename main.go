@@ -3,7 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -21,19 +24,22 @@ import (
 )
 
 var (
-	playerEndpoint      string
-	embedEndpoint       string
-	website             string
-	sitemapEndpoint     string
-	sitemapType         string
-	sitemapPathPrefix   string
-	requireCanonicalURL bool
-	includeContentLoc   bool
-	excludeMature       bool
-	excludeMatureText   bool
-	excludeRestricted   bool
-	pingSearchEngines   bool
-	printClaimColumns   bool
+	playerEndpoint        string
+	embedEndpoint         string
+	website               string
+	sitemapEndpoint       string
+	sitemapType           string
+	sitemapPathPrefix     string
+	requireCanonicalURL   bool
+	includeContentLoc     bool
+	excludeMature         bool
+	excludeMatureText     bool
+	excludeRestricted     bool
+	thumbnailPolicy       string
+	thumbnailCheckTimeout time.Duration
+	trustedThumbnailHosts string
+	pingSearchEngines     bool
+	printClaimColumns     bool
 )
 var cqApi *chainquery.CQApi
 
@@ -55,24 +61,38 @@ var claimIDPattern = regexp.MustCompile(`[0-9a-fA-F]{1,64}`)
 
 const invalidURLLogLimit = 160
 
+const (
+	thumbnailPolicyAll           = "all"
+	thumbnailPolicyTrusted       = "trusted"
+	thumbnailPolicyProbeExternal = "probe-external"
+)
+
+var trustedThumbnailHostSet = map[string]bool{}
+var thumbnailReachabilityCache = map[string]bool{}
+var thumbnailProbe = probeThumbnail
+
 type processStats struct {
-	Added            int
-	InvalidThumbnail int
-	MissingSdHash    int
-	PolicySkipped    int
-	MissingCanonical int
+	Added                int
+	InvalidThumbnail     int
+	UntrustedThumbnail   int
+	UnreachableThumbnail int
+	MissingSdHash        int
+	PolicySkipped        int
+	MissingCanonical     int
 }
 
 func (s *processStats) Add(other processStats) {
 	s.Added += other.Added
 	s.InvalidThumbnail += other.InvalidThumbnail
+	s.UntrustedThumbnail += other.UntrustedThumbnail
+	s.UnreachableThumbnail += other.UnreachableThumbnail
 	s.MissingSdHash += other.MissingSdHash
 	s.PolicySkipped += other.PolicySkipped
 	s.MissingCanonical += other.MissingCanonical
 }
 
 func (s processStats) Skipped() int {
-	return s.InvalidThumbnail + s.MissingSdHash + s.PolicySkipped + s.MissingCanonical
+	return s.InvalidThumbnail + s.UntrustedThumbnail + s.UnreachableThumbnail + s.MissingSdHash + s.PolicySkipped + s.MissingCanonical
 }
 
 func main() {
@@ -94,6 +114,9 @@ func main() {
 	cmd.Flags().BoolVar(&excludeMature, "exclude-mature", true, "skip mature/NSFW claims")
 	cmd.Flags().BoolVar(&excludeMatureText, "exclude-mature-text", true, "also skip mature claims by exact title/name/description terms")
 	cmd.Flags().BoolVar(&excludeRestricted, "exclude-restricted", true, "skip unlisted, private, members-only, and paywalled claims")
+	cmd.Flags().StringVar(&thumbnailPolicy, "thumbnail-policy", thumbnailPolicyTrusted, "thumbnail handling: all, trusted, probe-external")
+	cmd.Flags().DurationVar(&thumbnailCheckTimeout, "thumbnail-check-timeout", 2*time.Second, "timeout for external thumbnail probes")
+	cmd.Flags().StringVar(&trustedThumbnailHosts, "trusted-thumbnail-hosts", "thumbnails.lbry.com,thumbnails.odycdn.com,thumbs.odycdn.com,cards.odycdn.com", "comma-separated thumbnail hosts accepted without probing")
 	cmd.Flags().BoolVar(&pingSearchEngines, "ping-search-engines", false, "ping search engines after generating sitemaps")
 	cmd.Flags().BoolVar(&printClaimColumns, "print-claim-columns", false, "print Chainquery claim table columns and exit")
 
@@ -127,6 +150,7 @@ func crawler(cmd *cobra.Command, args []string) {
 	if requireCanonicalURL && !cqApi.HasClaimColumn("canonical_url") && !cqApi.HasClaimColumn("short_url") {
 		logrus.Info("Chainquery has no canonical_url or short_url column; deriving root watch URLs from name/claim_id fields")
 	}
+	initThumbnailPolicy()
 
 	prevId := uint64(0)
 	sm := stm.NewSitemap()
@@ -197,10 +221,18 @@ func crawler(cmd *cobra.Command, args []string) {
 func processClaims(sm *stm.Sitemap, claims []*chainquery.Claim) processStats {
 	stats := processStats{}
 	for _, c := range claims {
-		thumbnailURL, ok := normalizeHTTPURL(c.ThumbnailURL)
-		if !ok {
+		thumbnailURL, skipReason := sitemapThumbnailURL(c.ThumbnailURL)
+		switch skipReason {
+		case thumbnailSkipInvalid:
 			logrus.Errorf("invalid thumbnail URL found: %s", logSafeValue(c.ThumbnailURL))
 			stats.InvalidThumbnail++
+			continue
+		case thumbnailSkipUntrusted:
+			stats.UntrustedThumbnail++
+			continue
+		case thumbnailSkipUnreachable:
+			logrus.Warnf("unreachable thumbnail URL found: %s", logSafeValue(c.ThumbnailURL))
+			stats.UnreachableThumbnail++
 			continue
 		}
 		if len(c.SdHash) < 10 {
@@ -249,10 +281,12 @@ func processClaims(sm *stm.Sitemap, claims []*chainquery.Claim) processStats {
 
 func logProcessStats(stats processStats) {
 	logrus.Infof(
-		"generated %d sitemap URLs, skipped %d claims (invalid_thumbnail=%d missing_sd_hash=%d policy=%d missing_canonical=%d)",
+		"generated %d sitemap URLs, skipped %d claims (invalid_thumbnail=%d untrusted_thumbnail=%d unreachable_thumbnail=%d missing_sd_hash=%d policy=%d missing_canonical=%d)",
 		stats.Added,
 		stats.Skipped(),
 		stats.InvalidThumbnail,
+		stats.UntrustedThumbnail,
+		stats.UnreachableThumbnail,
 		stats.MissingSdHash,
 		stats.PolicySkipped,
 		stats.MissingCanonical,
@@ -272,6 +306,29 @@ func getSitemapPath() string {
 		return sitemapType
 	}
 	return prefix + "/" + sitemapType
+}
+
+func initThumbnailPolicy() {
+	thumbnailPolicy = strings.ToLower(strings.TrimSpace(thumbnailPolicy))
+	switch thumbnailPolicy {
+	case thumbnailPolicyAll, thumbnailPolicyTrusted, thumbnailPolicyProbeExternal:
+	default:
+		panic(fmt.Sprintf("invalid thumbnail policy %q", thumbnailPolicy))
+	}
+	trustedThumbnailHostSet = parseTrustedThumbnailHosts(trustedThumbnailHosts)
+	thumbnailReachabilityCache = map[string]bool{}
+	logrus.Infof("thumbnail policy: %s, trusted_hosts=%s", thumbnailPolicy, trustedThumbnailHosts)
+}
+
+func parseTrustedThumbnailHosts(raw string) map[string]bool {
+	hosts := map[string]bool{}
+	for _, host := range strings.Split(raw, ",") {
+		host = normalizeHost(host)
+		if host != "" {
+			hosts[host] = true
+		}
+	}
+	return hosts
 }
 
 func shouldSkipClaim(c *chainquery.Claim) bool {
@@ -549,6 +606,129 @@ func normalizeHTTPURL(raw string) (string, bool) {
 		return "", false
 	}
 	return normalized, true
+}
+
+type thumbnailSkipReason int
+
+const (
+	thumbnailSkipNone thumbnailSkipReason = iota
+	thumbnailSkipInvalid
+	thumbnailSkipUntrusted
+	thumbnailSkipUnreachable
+)
+
+func sitemapThumbnailURL(raw string) (string, thumbnailSkipReason) {
+	thumbnailURL, ok := normalizeHTTPURL(raw)
+	if !ok {
+		return "", thumbnailSkipInvalid
+	}
+
+	switch thumbnailPolicy {
+	case thumbnailPolicyAll:
+		return thumbnailURL, thumbnailSkipNone
+	case thumbnailPolicyTrusted:
+		if trustedThumbnailURL(thumbnailURL) {
+			return thumbnailURL, thumbnailSkipNone
+		}
+		return "", thumbnailSkipUntrusted
+	case thumbnailPolicyProbeExternal:
+		if trustedThumbnailURL(thumbnailURL) || thumbnailReachable(thumbnailURL) {
+			return thumbnailURL, thumbnailSkipNone
+		}
+		return "", thumbnailSkipUnreachable
+	default:
+		return "", thumbnailSkipInvalid
+	}
+}
+
+func trustedThumbnailURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return trustedThumbnailHostSet[normalizeHost(parsed.Host)]
+}
+
+func normalizeHost(raw string) string {
+	host := strings.ToLower(strings.TrimSpace(raw))
+	if host == "" {
+		return ""
+	}
+	if splitHost, _, err := net.SplitHostPort(host); err == nil {
+		host = splitHost
+	}
+	return strings.Trim(host, "[]")
+}
+
+func thumbnailReachable(thumbnailURL string) bool {
+	if reachable, ok := thumbnailReachabilityCache[thumbnailURL]; ok {
+		return reachable
+	}
+	reachable := thumbnailProbe(thumbnailURL)
+	thumbnailReachabilityCache[thumbnailURL] = reachable
+	return reachable
+}
+
+func probeThumbnail(thumbnailURL string) bool {
+	client := &http.Client{Timeout: thumbnailCheckTimeout}
+	if thumbnailHEADLooksReachable(client, thumbnailURL) {
+		return true
+	}
+	return thumbnailGETLooksReachable(client, thumbnailURL)
+}
+
+func thumbnailHEADLooksReachable(client *http.Client, thumbnailURL string) bool {
+	req, err := http.NewRequest(http.MethodHead, thumbnailURL, nil)
+	if err != nil {
+		return false
+	}
+	setThumbnailProbeHeaders(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return false
+	}
+	return contentTypeLooksImage(resp.Header.Get("Content-Type"))
+}
+
+func thumbnailGETLooksReachable(client *http.Client, thumbnailURL string) bool {
+	req, err := http.NewRequest(http.MethodGet, thumbnailURL, nil)
+	if err != nil {
+		return false
+	}
+	setThumbnailProbeHeaders(req)
+	req.Header.Set("Range", "bytes=0-511")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return false
+	}
+	if contentTypeLooksImage(resp.Header.Get("Content-Type")) {
+		return true
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if err != nil || len(body) == 0 {
+		return false
+	}
+	return contentTypeLooksImage(http.DetectContentType(body))
+}
+
+func setThumbnailProbeHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", "Odysee-Sitemap-Generator/2026")
+	req.Header.Set("Accept", "image/*,*/*;q=0.8")
+}
+
+func contentTypeLooksImage(contentType string) bool {
+	contentType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	return strings.HasPrefix(contentType, "image/")
 }
 
 func logSafeValue(raw string) string {

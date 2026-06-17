@@ -34,6 +34,11 @@ Flags:
       --sitemap-path-prefix string
                                   optional path prefix under the public sitemap root
       --sitemap-endpoint string   endpoint for embeds (default "https://sitemaps.odysee.com")
+      --thumbnail-check-timeout duration
+                                  timeout for external thumbnail probes (default 2s)
+      --thumbnail-policy string   thumbnail handling: all, trusted, probe-external (default "trusted")
+      --trusted-thumbnail-hosts string
+                                  comma-separated thumbnail hosts accepted without probing (default "thumbnails.lbry.com,thumbnails.odycdn.com,thumbs.odycdn.com,cards.odycdn.com")
       --type string               type of sitemap to generate (global, monthly, weekly, daily, hourly (default "global")
       --website string            endpoint for embeds (default "https://odysee.com")
 ```
@@ -50,6 +55,8 @@ That writes to `public/2026/hourly` and emits index URLs under `https://sitemaps
 Search engine pings are disabled by default on this branch; pass `--ping-search-engines` only for the final production path.
 
 When Chainquery exposes `canonical_url` or `short_url`, the generator uses those paths directly. Older Chainquery snapshots that only have name/claim-id fields derive root watch URLs like `/video-name:a`; the fallback intentionally does not derive channel-qualified paths because this schema lacks the SDK's channel-signature-validity flag.
+
+The default thumbnail policy is `trusted`, which skips video entries whose thumbnails are not on Odysee-controlled thumbnail hosts. Use `--thumbnail-policy=probe-external` to include external thumbnails only after a short reachability probe, or `--thumbnail-policy=all` to keep the previous behavior of accepting any valid HTTP thumbnail URL.
 
 ## Running from Source
 
