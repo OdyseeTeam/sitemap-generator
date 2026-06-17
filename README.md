@@ -22,12 +22,32 @@ Usage:
 
 Flags:
       --embed-endpoint string     endpoint for embeds (default "https://odysee.com/$/embed/")
+      --exclude-mature            skip mature/NSFW claims (default true)
+      --exclude-mature-text       also skip mature claims by exact title/name/description terms (default true)
+      --exclude-restricted        skip unlisted, private, members-only, and paywalled claims (default true)
   -h, --help                      help for sitemap-generator
+      --include-content-loc       include direct video content_loc URLs
       --player-endpoint string    endpoint of the player (default "https://player.odycdn.com/")
+      --ping-search-engines       ping search engines after generating sitemaps
+      --print-claim-columns       print Chainquery claim table columns and exit
+      --require-canonical-url     skip claims that cannot be converted to a canonical-style watch URL (default true)
+      --sitemap-path-prefix string
+                                  optional path prefix under the public sitemap root
       --sitemap-endpoint string   endpoint for embeds (default "https://sitemaps.odysee.com")
       --type string               type of sitemap to generate (global, monthly, weekly, daily, hourly (default "global")
       --website string            endpoint for embeds (default "https://odysee.com")
 ```
+
+## Parallel testing
+
+Use `--sitemap-path-prefix` to write a new sitemap tree beside the current production files:
+
+```
+./sitemap-generator --type hourly --sitemap-path-prefix 2026
+```
+
+That writes to `public/2026/hourly` and emits index URLs under `https://sitemaps.odysee.com/2026/hourly/...`.
+Search engine pings are disabled by default on this branch; pass `--ping-search-engines` only for the final production path.
 
 ## Running from Source
 

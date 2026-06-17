@@ -1,27 +1,79 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"mime"
 	"net/url"
 	"os"
+	"regexp"
+	"strings"
 	"time"
+	"unicode"
 
 	"odysee-sitemap-generator/chainquery"
 	"odysee-sitemap-generator/configs"
 
 	"github.com/ikeikeikeike/go-sitemap-generator/stm"
+	"github.com/lbryio/lbry.go/v2/extras/null"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 )
 
 var (
-	playerEndpoint  string
-	embedEndpoint   string
-	website         string
-	sitemapEndpoint string
-	sitemapType     string
+	playerEndpoint      string
+	embedEndpoint       string
+	website             string
+	sitemapEndpoint     string
+	sitemapType         string
+	sitemapPathPrefix   string
+	requireCanonicalURL bool
+	includeContentLoc   bool
+	excludeMature       bool
+	excludeMatureText   bool
+	excludeRestricted   bool
+	pingSearchEngines   bool
+	printClaimColumns   bool
 )
 var cqApi *chainquery.CQApi
+
+var matureTags = map[string]bool{
+	"porn": true, "porno": true, "nsfw": true, "mature": true, "xxx": true,
+	"sex": true, "creampie": true, "blowjob": true, "handjob": true,
+	"boobs": true, "big boobs": true, "big dick": true, "pussy": true,
+	"cumshot": true, "anal": true, "hard fucking": true, "ass": true,
+	"fuck": true, "hentai": true,
+}
+
+var restrictedTags = map[string]bool{
+	"c:unlisted": true, "c:private": true,
+	"c:members-only": true, "chat:members-only": true,
+	"c:purchase": true, "c:rental": true,
+}
+
+var claimIDPattern = regexp.MustCompile(`[0-9a-fA-F]{1,64}`)
+
+const invalidURLLogLimit = 160
+
+type processStats struct {
+	Added            int
+	InvalidThumbnail int
+	MissingSdHash    int
+	PolicySkipped    int
+	MissingCanonical int
+}
+
+func (s *processStats) Add(other processStats) {
+	s.Added += other.Added
+	s.InvalidThumbnail += other.InvalidThumbnail
+	s.MissingSdHash += other.MissingSdHash
+	s.PolicySkipped += other.PolicySkipped
+	s.MissingCanonical += other.MissingCanonical
+}
+
+func (s processStats) Skipped() int {
+	return s.InvalidThumbnail + s.MissingSdHash + s.PolicySkipped + s.MissingCanonical
+}
 
 func main() {
 	cmd := &cobra.Command{
@@ -36,6 +88,14 @@ func main() {
 	cmd.Flags().StringVar(&website, "website", "https://odysee.com", "endpoint for embeds")
 	cmd.Flags().StringVar(&sitemapEndpoint, "sitemap-endpoint", "https://sitemaps.odysee.com", "endpoint for embeds")
 	cmd.Flags().StringVar(&sitemapType, "type", "global", "type of sitemap to generate (global, monthly, weekly, daily, hourly")
+	cmd.Flags().StringVar(&sitemapPathPrefix, "sitemap-path-prefix", "", "optional path prefix under the public sitemap root")
+	cmd.Flags().BoolVar(&requireCanonicalURL, "require-canonical-url", true, "skip claims that cannot be converted to a canonical-style watch URL")
+	cmd.Flags().BoolVar(&includeContentLoc, "include-content-loc", false, "include direct video content_loc URLs")
+	cmd.Flags().BoolVar(&excludeMature, "exclude-mature", true, "skip mature/NSFW claims")
+	cmd.Flags().BoolVar(&excludeMatureText, "exclude-mature-text", true, "also skip mature claims by exact title/name/description terms")
+	cmd.Flags().BoolVar(&excludeRestricted, "exclude-restricted", true, "skip unlisted, private, members-only, and paywalled claims")
+	cmd.Flags().BoolVar(&pingSearchEngines, "ping-search-engines", false, "ping search engines after generating sitemaps")
+	cmd.Flags().BoolVar(&printClaimColumns, "print-claim-columns", false, "print Chainquery claim table columns and exit")
 
 	if err := cmd.Execute(); err != nil {
 		fmt.Println(err)
@@ -51,11 +111,27 @@ func crawler(cmd *cobra.Command, args []string) {
 	if err != nil {
 		panic(err)
 	}
+	if printClaimColumns {
+		for _, column := range cqApi.ClaimColumns() {
+			fmt.Println(column)
+		}
+		return
+	}
+	logrus.Infof(
+		"optional claim columns: canonical_url=%t short_url=%t tags=%t publisher_id=%t claim_id_list=%t",
+		cqApi.HasClaimColumn("canonical_url"),
+		cqApi.HasClaimColumn("short_url"),
+		cqApi.HasClaimColumn("tags"),
+		cqApi.HasClaimColumn("publisher_id"),
+		cqApi.HasClaimColumn("claim_id_list"),
+	)
+	if requireCanonicalURL && !cqApi.HasClaimColumn("canonical_url") && !cqApi.HasClaimColumn("short_url") {
+		logrus.Info("Chainquery has no canonical_url or short_url column; deriving watch URLs from publisher/name/claim_id fields")
+	}
 
 	prevId := uint64(0)
-	newPrevId := uint64(0)
 	sm := stm.NewSitemap()
-	sm.SetSitemapsPath(sitemapType)
+	sm.SetSitemapsPath(getSitemapPath())
 	sm.SetDefaultHost(website)
 	sm.SetSitemapsHost(sitemapEndpoint)
 	sm.SetCompress(true)
@@ -70,7 +146,6 @@ func crawler(cmd *cobra.Command, args []string) {
 
 	switch sitemapType {
 	case "global":
-		newPrevId = 0
 	case "monthly":
 		since = time.Now().AddDate(0, -1, 0)
 	case "weekly":
@@ -83,64 +158,432 @@ func crawler(cmd *cobra.Command, args []string) {
 		panic("invalid sitemap type")
 	}
 
-	newPrevId, err = cqApi.GetIdFor(since)
-	if err != nil {
-		panic(err)
-	}
-	//newPrevId = 24750000
-
-	for prevId < topId {
-		if prevId == newPrevId {
-			newPrevId++
-		}
-		prevId = newPrevId
-		var claims []*chainquery.Claim
-		claims, newPrevId, err = cqApi.GetVideoStreamsBatch(prevId, 50000, since)
+	if sitemapType != "global" {
+		startId, err := cqApi.GetIdFor(since)
 		if err != nil {
 			panic(err)
 		}
-		processClaims(sm, claims)
+		if startId == 0 {
+			logrus.Infof("no claims found for %s sitemap window", sitemapType)
+			finalizeSitemap(sm)
+			return
+		}
+		prevId = startId - 1
 	}
-	sm.Finalize().PingSearchEngines()
+
+	totalStats := processStats{}
+
+	for prevId < topId {
+		var claims []*chainquery.Claim
+		var nextId uint64
+		claims, nextId, err = cqApi.GetVideoStreamsBatch(prevId, 50000, since)
+		if err != nil {
+			panic(err)
+		}
+		if nextId <= prevId {
+			logrus.Warnf("stopping sitemap generation because batch did not advance past id %d", prevId)
+			break
+		}
+		totalStats.Add(processClaims(sm, claims))
+		prevId = nextId
+	}
+	logProcessStats(totalStats)
+	if totalStats.Added == 0 {
+		logrus.Warn("no sitemap URLs generated; skipping finalization because the sitemap library panics on an empty set")
+		return
+	}
+	finalizeSitemap(sm)
 }
 
-func processClaims(sm *stm.Sitemap, claims []*chainquery.Claim) {
+func processClaims(sm *stm.Sitemap, claims []*chainquery.Claim) processStats {
+	stats := processStats{}
 	for _, c := range claims {
-		_, err := url.ParseRequestURI(c.ThumbnailURL)
-		if err != nil {
-			logrus.Errorf("invalid thumbnail URL found: %s", c.ThumbnailURL)
+		thumbnailURL, ok := normalizeHTTPURL(c.ThumbnailURL)
+		if !ok {
+			logrus.Errorf("invalid thumbnail URL found: %s", logSafeValue(c.ThumbnailURL))
+			stats.InvalidThumbnail++
 			continue
 		}
-		description := parseDescription(c.Description.String)
+		if len(c.SdHash) < 10 {
+			stats.MissingSdHash++
+			continue
+		}
+		if shouldSkipClaim(c) {
+			stats.PolicySkipped++
+			continue
+		}
+		webPath, ok := claimWebPath(c)
+		if !ok {
+			stats.MissingCanonical++
+			continue
+		}
+		description := parseDescription(c.Description.String, c.Title)
 		releaseTime := time.Unix(c.TransactionTime, 0)
 		if !c.ReleaseTime.IsNull() {
 			releaseTime = time.Unix(c.ReleaseTime.Int64, 0)
 		}
-		if len(c.SdHash) < 10 {
-			continue
-		}
 		videoURL := stm.URL{
-			"thumbnail_loc":    c.ThumbnailURL,
+			"thumbnail_loc":    thumbnailURL,
 			"title":            c.Title,
 			"description":      description,
 			"publication_date": releaseTime.Format("2006-01-02T15:04:05-07:00"),
-			"player_loc":       stm.Attrs{fmt.Sprintf("%s%s/%s", embedEndpoint, c.Name, c.ClaimID), map[string]string{"allow_embed": "Yes", "autoplay": "autoplay=1"}},
-			"content_loc":      fmt.Sprintf("%sapi/v3/streams/free/%s/%s/%s", playerEndpoint, c.Name, c.ClaimID, c.SdHash[:6]),
+			"player_loc":       stm.Attrs{buildEmbedURL(webPath), map[string]string{"allow_embed": "Yes", "autoplay": "autoplay=1"}},
+			"family_friendly":  "yes",
+		}
+		if includeContentLoc {
+			if contentURL := buildContentURL(c); contentURL != "" {
+				videoURL["content_loc"] = contentURL
+			}
 		}
 		if !c.Duration.IsNull() && c.Duration.Int >= 1 && c.Duration.Int < 28800 {
 			videoURL["duration"] = c.Duration.Int
 		}
 		urlToAdd := stm.URL{
-			"loc":   fmt.Sprintf("/%s/%s", url.QueryEscape(c.Name), c.ClaimID),
+			"loc":   webPath,
 			"video": videoURL,
 		}
 		sm.Add(urlToAdd)
+		stats.Added++
+	}
+	return stats
+}
+
+func logProcessStats(stats processStats) {
+	logrus.Infof(
+		"generated %d sitemap URLs, skipped %d claims (invalid_thumbnail=%d missing_sd_hash=%d policy=%d missing_canonical=%d)",
+		stats.Added,
+		stats.Skipped(),
+		stats.InvalidThumbnail,
+		stats.MissingSdHash,
+		stats.PolicySkipped,
+		stats.MissingCanonical,
+	)
+}
+
+func finalizeSitemap(sm *stm.Sitemap) {
+	finalized := sm.Finalize()
+	if pingSearchEngines {
+		finalized.PingSearchEngines()
 	}
 }
 
-func parseDescription(description string) string {
-	if len(description) > 1000 {
-		return description[:1000] + "..."
+func getSitemapPath() string {
+	prefix := strings.Trim(sitemapPathPrefix, "/")
+	if prefix == "" {
+		return sitemapType
+	}
+	return prefix + "/" + sitemapType
+}
+
+func shouldSkipClaim(c *chainquery.Claim) bool {
+	tags := claimTags(c)
+	if excludeRestricted && hasBlockedTag(tags, restrictedTags) {
+		return true
+	}
+	if excludeMature && hasBlockedTag(tags, matureTags) {
+		return true
+	}
+	if excludeMature && excludeMatureText && claimTextLooksMature(c) {
+		return true
+	}
+	return false
+}
+
+func hasBlockedTag(tags []string, blocked map[string]bool) bool {
+	for _, tag := range tags {
+		if blocked[tag] {
+			return true
+		}
+	}
+	return false
+}
+
+func claimTags(c *chainquery.Claim) []string {
+	return parseTags(c.Tags.String)
+}
+
+func parseTags(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+
+	var stringTags []string
+	if err := json.Unmarshal([]byte(raw), &stringTags); err == nil {
+		return normalizeTags(stringTags)
+	}
+
+	var objectTags []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(raw), &objectTags); err == nil {
+		tags := make([]string, 0, len(objectTags))
+		for _, tag := range objectTags {
+			if tag.Name != "" {
+				tags = append(tags, tag.Name)
+			} else if tag.Value != "" {
+				tags = append(tags, tag.Value)
+			}
+		}
+		return normalizeTags(tags)
+	}
+
+	return normalizeTags(strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';'
+	}))
+}
+
+func normalizeTags(tags []string) []string {
+	normalized := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		tag = strings.ToLower(strings.TrimSpace(tag))
+		if tag != "" {
+			normalized = append(normalized, tag)
+		}
+	}
+	return normalized
+}
+
+func claimTextLooksMature(c *chainquery.Claim) bool {
+	text := strings.ToLower(strings.Join([]string{c.Name, c.Title, c.Description.String}, " "))
+	for tag := range matureTags {
+		if containsTerm(text, tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsTerm(text string, term string) bool {
+	term = strings.ToLower(strings.TrimSpace(term))
+	if term == "" {
+		return false
+	}
+	if strings.Contains(term, " ") {
+		return strings.Contains(text, term)
+	}
+	for _, token := range strings.FieldsFunc(text, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	}) {
+		if token == term {
+			return true
+		}
+	}
+	return false
+}
+
+func claimWebPath(c *chainquery.Claim) (string, bool) {
+	for _, candidate := range []string{c.CanonicalURL.String, c.ShortURL.String} {
+		if webPath, ok := lbryURIToWebPath(candidate); ok {
+			return webPath, true
+		}
+	}
+	if webPath, ok := chainqueryWebPath(c); ok {
+		return webPath, true
+	}
+	if requireCanonicalURL {
+		return "", false
+	}
+	return "/" + escapeWebPathSegment(c.Name) + "/" + escapeWebPathSegment(c.ClaimID), true
+}
+
+func chainqueryWebPath(c *chainquery.Claim) (string, bool) {
+	if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.ClaimID) == "" {
+		return "", false
+	}
+
+	streamShortID := shortClaimID(c.ClaimID, c.ClaimIDList.String, c.ClaimCount)
+	streamSegment := escapeWebPathSegment(c.Name + ":" + streamShortID)
+
+	if c.PublisherID.String != "" && c.PublisherName.String != "" {
+		publisherShortID := shortClaimID(c.PublisherID.String, c.PublisherClaimIDList.String, c.PublisherClaimCount)
+		publisherSegment := escapeWebPathSegment(c.PublisherName.String + ":" + publisherShortID)
+		return "/" + publisherSegment + "/" + streamSegment, true
+	}
+
+	return "/" + streamSegment, true
+}
+
+func shortClaimID(claimID string, claimIDList string, claimCount null.Int) string {
+	claimID = strings.ToLower(strings.TrimSpace(claimID))
+	if claimID == "" {
+		return ""
+	}
+
+	claimIDs := parseClaimIDList(claimIDList)
+	if len(claimIDs) == 0 && !claimCount.IsNull() && claimCount.Int > 1 {
+		return claimID
+	}
+
+	for prefixLength := 1; prefixLength <= len(claimID); prefixLength++ {
+		prefix := claimID[:prefixLength]
+		if claimIDPrefixIsUnique(prefix, claimID, claimIDs) {
+			return prefix
+		}
+	}
+
+	return claimID
+}
+
+func claimIDPrefixIsUnique(prefix string, currentClaimID string, claimIDs []string) bool {
+	for _, claimID := range claimIDs {
+		claimID = strings.ToLower(strings.TrimSpace(claimID))
+		if claimID == "" || claimID == currentClaimID {
+			continue
+		}
+		if strings.HasPrefix(claimID, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseClaimIDList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err == nil {
+		return normalizeClaimIDs(ids)
+	}
+
+	return normalizeClaimIDs(claimIDPattern.FindAllString(raw, -1))
+}
+
+func normalizeClaimIDs(ids []string) []string {
+	normalized := make([]string, 0, len(ids))
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		normalized = append(normalized, id)
+	}
+	return normalized
+}
+
+func lbryURIToWebPath(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	raw = strings.TrimPrefix(raw, "lbry://")
+	raw = strings.ReplaceAll(raw, "#", ":")
+	raw = strings.Trim(raw, "/")
+	if raw == "" {
+		return "", false
+	}
+	return "/" + escapeWebPath(raw), true
+}
+
+func escapeWebPath(raw string) string {
+	segments := strings.Split(raw, "/")
+	for i, segment := range segments {
+		segments[i] = escapeWebPathSegment(segment)
+	}
+	return strings.Join(segments, "/")
+}
+
+func escapeWebPathSegment(segment string) string {
+	escaped := url.PathEscape(segment)
+	escaped = strings.ReplaceAll(escaped, "%40", "@")
+	escaped = strings.ReplaceAll(escaped, "%3A", ":")
+	return strings.ReplaceAll(escaped, "%3a", ":")
+}
+
+func buildEmbedURL(webPath string) string {
+	return strings.TrimRight(embedEndpoint, "/") + webPath
+}
+
+func buildContentURL(c *chainquery.Claim) string {
+	if len(c.SdHash) < 6 {
+		return ""
+	}
+	fileName := c.SdHash[:6] + mediaExtension(c.ContentType.String)
+	return joinURLPath(playerEndpoint, "api", "v3", "streams", "free", c.Name, c.ClaimID, fileName)
+}
+
+func joinURLPath(base string, segments ...string) string {
+	escapedSegments := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		escapedSegments = append(escapedSegments, url.PathEscape(segment))
+	}
+	return strings.TrimRight(base, "/") + "/" + strings.Join(escapedSegments, "/")
+}
+
+func mediaExtension(contentType string) string {
+	contentType = strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch contentType {
+	case "video/mp4":
+		return ".mp4"
+	case "video/webm":
+		return ".webm"
+	case "video/ogg":
+		return ".ogv"
+	case "video/x-matroska":
+		return ".mkv"
+	case "video/quicktime":
+		return ".mov"
+	}
+	if contentType == "" {
+		return ""
+	}
+	extensions, err := mime.ExtensionsByType(contentType)
+	if err != nil || len(extensions) == 0 {
+		return ""
+	}
+	return extensions[0]
+}
+
+func isHTTPURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+}
+
+func normalizeHTTPURL(raw string) (string, bool) {
+	normalized := strings.TrimSpace(raw)
+	if !isHTTPURL(normalized) {
+		return "", false
+	}
+	return normalized, true
+}
+
+func logSafeValue(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "<empty>"
+	}
+	cleaned = strings.Map(func(r rune) rune {
+		switch r {
+		case '\n', '\r', '\t':
+			return ' '
+		default:
+			return r
+		}
+	}, cleaned)
+	runes := []rune(cleaned)
+	if len(runes) > invalidURLLogLimit {
+		return string(runes[:invalidURLLogLimit]) + "..."
+	}
+	return cleaned
+}
+
+func parseDescription(description string, title string) string {
+	description = strings.TrimSpace(description)
+	if description == "" {
+		description = fmt.Sprintf("View %s on Odysee", title)
+	}
+	runes := []rune(description)
+	if len(runes) > 2048 {
+		return string(runes[:2048]) + "..."
 	}
 	return description
 }
