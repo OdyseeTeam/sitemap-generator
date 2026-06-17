@@ -50,25 +50,21 @@ func connect() (*sql.DB, error) {
 }
 
 type Claim struct {
-	ClaimID              string      `json:"claim_id"`
-	Name                 string      `json:"name"`
-	CanonicalURL         null.String `json:"canonical_url"`
-	ShortURL             null.String `json:"short_url"`
-	ClaimCount           null.Int    `json:"claim_count"`
-	ClaimIDList          null.String `json:"claim_id_list"`
-	PublisherID          null.String `json:"publisher_id"`
-	PublisherName        null.String `json:"publisher_name"`
-	PublisherClaimCount  null.Int    `json:"publisher_claim_count"`
-	PublisherClaimIDList null.String `json:"publisher_claim_id_list"`
-	ThumbnailURL         string      `json:"thumbnail_url"`
-	Title                string      `json:"title"`
-	Description          null.String `json:"description"`
-	SdHash               string      `json:"sd_hash"`
-	ContentType          null.String `json:"content_type"`
-	Tags                 null.String `json:"tags"`
-	Duration             null.Int    `json:"duration"`
-	ReleaseTime          null.Int64  `json:"release_time"`
-	TransactionTime      int64       `json:"transaction_time"`
+	ClaimID         string      `json:"claim_id"`
+	Name            string      `json:"name"`
+	CanonicalURL    null.String `json:"canonical_url"`
+	ShortURL        null.String `json:"short_url"`
+	ClaimCount      null.Int    `json:"claim_count"`
+	ClaimIDList     null.String `json:"claim_id_list"`
+	ThumbnailURL    string      `json:"thumbnail_url"`
+	Title           string      `json:"title"`
+	Description     null.String `json:"description"`
+	SdHash          string      `json:"sd_hash"`
+	ContentType     null.String `json:"content_type"`
+	Tags            null.String `json:"tags"`
+	Duration        null.Int    `json:"duration"`
+	ReleaseTime     null.Int64  `json:"release_time"`
+	TransactionTime int64       `json:"transaction_time"`
 }
 
 func (c *CQApi) GetVideoStreams() ([]*Claim, error) {
@@ -89,7 +85,7 @@ where claim.bid_state = ?
 	claims := make([]*Claim, 0, 100000)
 	for rows.Next() {
 		var claim Claim
-		err = rows.Scan(&claim.ClaimID, &claim.Name, &claim.CanonicalURL, &claim.ShortURL, &claim.ClaimCount, &claim.ClaimIDList, &claim.PublisherID, &claim.PublisherName, &claim.PublisherClaimCount, &claim.PublisherClaimIDList, &claim.ThumbnailURL, &claim.Title, &claim.Description, &claim.SdHash, &claim.ContentType, &claim.Tags, &claim.Duration, &claim.ReleaseTime, &claim.TransactionTime)
+		err = rows.Scan(&claim.ClaimID, &claim.Name, &claim.CanonicalURL, &claim.ShortURL, &claim.ClaimCount, &claim.ClaimIDList, &claim.ThumbnailURL, &claim.Title, &claim.Description, &claim.SdHash, &claim.ContentType, &claim.Tags, &claim.Duration, &claim.ReleaseTime, &claim.TransactionTime)
 		if err != nil {
 			return nil, errors.Err(err)
 		}
@@ -126,7 +122,7 @@ where claim.id > ?
 	for rows.Next() {
 		var claim Claim
 		var lastId uint64
-		err = rows.Scan(&lastId, &claim.ClaimID, &claim.Name, &claim.CanonicalURL, &claim.ShortURL, &claim.ClaimCount, &claim.ClaimIDList, &claim.PublisherID, &claim.PublisherName, &claim.PublisherClaimCount, &claim.PublisherClaimIDList, &claim.ThumbnailURL, &claim.Title, &claim.Description, &claim.SdHash, &claim.ContentType, &claim.Tags, &claim.Duration, &claim.ReleaseTime, &claim.TransactionTime)
+		err = rows.Scan(&lastId, &claim.ClaimID, &claim.Name, &claim.CanonicalURL, &claim.ShortURL, &claim.ClaimCount, &claim.ClaimIDList, &claim.ThumbnailURL, &claim.Title, &claim.Description, &claim.SdHash, &claim.ContentType, &claim.Tags, &claim.Duration, &claim.ReleaseTime, &claim.TransactionTime)
 		if err != nil {
 			return nil, prevId, errors.Err(err)
 		}
@@ -203,10 +199,6 @@ func (c *CQApi) claimSelectColumns(includeID bool) string {
 		c.optionalColumn("claim", "short_url", "short_url"),
 		c.optionalColumn("claim", "claim_count", "claim_count"),
 		c.optionalColumn("claim", "claim_id_list", "claim_id_list"),
-		c.optionalColumn("claim", "publisher_id", "publisher_id"),
-		c.optionalPublisherColumn("name", "publisher_name"),
-		c.optionalPublisherColumn("claim_count", "publisher_claim_count"),
-		c.optionalPublisherColumn("claim_id_list", "publisher_claim_id_list"),
 		"claim.thumbnail_url",
 		"claim.title",
 		"claim.description",
@@ -221,22 +213,12 @@ func (c *CQApi) claimSelectColumns(includeID bool) string {
 }
 
 func (c *CQApi) claimFromClause() string {
-	if c.HasClaimColumn("publisher_id") {
-		return "FROM claim LEFT JOIN claim AS publisher ON publisher.claim_id = claim.publisher_id"
-	}
 	return "FROM claim"
 }
 
 func (c *CQApi) optionalColumn(tableAlias, name, resultAlias string) string {
 	if c.HasClaimColumn(name) {
 		return fmt.Sprintf("%s.%s AS %s", tableAlias, name, resultAlias)
-	}
-	return fmt.Sprintf("NULL AS %s", resultAlias)
-}
-
-func (c *CQApi) optionalPublisherColumn(name, resultAlias string) string {
-	if c.HasClaimColumn("publisher_id") && c.HasClaimColumn(name) {
-		return fmt.Sprintf("publisher.%s AS %s", name, resultAlias)
 	}
 	return fmt.Sprintf("NULL AS %s", resultAlias)
 }

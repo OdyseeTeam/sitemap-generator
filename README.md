@@ -49,6 +49,8 @@ Use `--sitemap-path-prefix` to write a new sitemap tree beside the current produ
 That writes to `public/2026/hourly` and emits index URLs under `https://sitemaps.odysee.com/2026/hourly/...`.
 Search engine pings are disabled by default on this branch; pass `--ping-search-engines` only for the final production path.
 
+When Chainquery exposes `canonical_url` or `short_url`, the generator uses those paths directly. Older Chainquery snapshots that only have name/claim-id fields derive root watch URLs like `/video-name:a`; the fallback intentionally does not derive channel-qualified paths because this schema lacks the SDK's channel-signature-validity flag.
+
 ## Running from Source
 
 Clone the repository and run `make`

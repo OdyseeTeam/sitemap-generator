@@ -59,26 +59,22 @@ func TestClaimWebPathDerivesUnchannelledPath(t *testing.T) {
 	}
 }
 
-func TestClaimWebPathDerivesChannelPath(t *testing.T) {
+func TestClaimWebPathDerivesRootPathWithPublisherData(t *testing.T) {
 	requireCanonicalURL = true
 	t.Cleanup(func() { requireCanonicalURL = true })
 
 	got, ok := claimWebPath(&chainquery.Claim{
-		Name:                 "basterd-bitch",
-		ClaimID:              "b266be0af7aa77a802e9017338b7eaa98c8fe45c",
-		ClaimCount:           null.IntFrom(3),
-		ClaimIDList:          null.StringFrom(`["a266be0af7aa77a802e9017338b7eaa98c8fe45c","b266be0af7aa77a802e9017338b7eaa98c8fe45c","b366be0af7aa77a802e9017338b7eaa98c8fe45c"]`),
-		PublisherID:          null.StringFrom("24abcd0af7aa77a802e9017338b7eaa98c8fe45c"),
-		PublisherName:        null.StringFrom("@Painmore"),
-		PublisherClaimCount:  null.IntFrom(2),
-		PublisherClaimIDList: null.StringFrom(`["24abcd0af7aa77a802e9017338b7eaa98c8fe45c","25abcd0af7aa77a802e9017338b7eaa98c8fe45c"]`),
+		Name:        "basterd-bitch",
+		ClaimID:     "b266be0af7aa77a802e9017338b7eaa98c8fe45c",
+		ClaimCount:  null.IntFrom(3),
+		ClaimIDList: null.StringFrom(`["a266be0af7aa77a802e9017338b7eaa98c8fe45c","b266be0af7aa77a802e9017338b7eaa98c8fe45c","b366be0af7aa77a802e9017338b7eaa98c8fe45c"]`),
 	})
 	if !ok {
-		t.Fatal("expected derived channel URL")
+		t.Fatal("expected derived URL")
 	}
-	want := "/@Painmore:24/basterd-bitch:b2"
+	want := "/basterd-bitch:b2"
 	if got != want {
-		t.Fatalf("unexpected derived channel path: got %q, want %q", got, want)
+		t.Fatalf("unexpected derived path: got %q, want %q", got, want)
 	}
 }
 

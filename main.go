@@ -118,15 +118,14 @@ func crawler(cmd *cobra.Command, args []string) {
 		return
 	}
 	logrus.Infof(
-		"optional claim columns: canonical_url=%t short_url=%t tags=%t publisher_id=%t claim_id_list=%t",
+		"optional claim columns: canonical_url=%t short_url=%t tags=%t claim_id_list=%t",
 		cqApi.HasClaimColumn("canonical_url"),
 		cqApi.HasClaimColumn("short_url"),
 		cqApi.HasClaimColumn("tags"),
-		cqApi.HasClaimColumn("publisher_id"),
 		cqApi.HasClaimColumn("claim_id_list"),
 	)
 	if requireCanonicalURL && !cqApi.HasClaimColumn("canonical_url") && !cqApi.HasClaimColumn("short_url") {
-		logrus.Info("Chainquery has no canonical_url or short_url column; deriving watch URLs from publisher/name/claim_id fields")
+		logrus.Info("Chainquery has no canonical_url or short_url column; deriving root watch URLs from name/claim_id fields")
 	}
 
 	prevId := uint64(0)
@@ -393,15 +392,11 @@ func chainqueryWebPath(c *chainquery.Claim) (string, bool) {
 		return "", false
 	}
 
+	// Chainquery on the sitemap host does not expose the SDK's is_channel_signature_valid flag.
+	// Only use channel-qualified paths when they come from canonical_url/short_url; derived
+	// fallback paths stay root-scoped so invalid historical channel signatures still resolve.
 	streamShortID := shortClaimID(c.ClaimID, c.ClaimIDList.String, c.ClaimCount)
 	streamSegment := escapeWebPathSegment(c.Name + ":" + streamShortID)
-
-	if c.PublisherID.String != "" && c.PublisherName.String != "" {
-		publisherShortID := shortClaimID(c.PublisherID.String, c.PublisherClaimIDList.String, c.PublisherClaimCount)
-		publisherSegment := escapeWebPathSegment(c.PublisherName.String + ":" + publisherShortID)
-		return "/" + publisherSegment + "/" + streamSegment, true
-	}
-
 	return "/" + streamSegment, true
 }
 
